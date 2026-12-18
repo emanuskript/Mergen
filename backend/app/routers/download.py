@@ -4,12 +4,17 @@ import io
 import json
 import os
 import zipfile
+from threading import Lock
+
+from app.services.visualization import draw_coco_on_image
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.services.file_manager import get_task, get_task_dir
 from app.services.page_xml import coco_to_page_xml
+
+_export_lock = Lock()
 
 router = APIRouter(tags=["download"])
 
@@ -30,14 +35,20 @@ async def download_coco_json(task_id: str):
 
 
 @router.get("/download/{task_id}/annotated_image")
-async def download_annotated_image(task_id: str):
+def download_annotated_image(task_id: str):
     """Download the annotated image for a single-image task."""
     task = get_task(task_id)
     if task is None or task.annotated_image_path is None:
         raise HTTPException(status_code=404, detail="Task not found or no annotated image.")
 
-    if not os.path.exists(task.annotated_image_path):
-        raise HTTPException(status_code=404, detail="Annotated image file not found.")
+    with _export_lock:
+        if not os.path.exists(task.annotated_image_path):
+            if not task.source_image_path or not os.path.isfile(task.source_image_path):
+                raise HTTPException(status_code=404, detail="Source image expired.")
+            os.makedirs(os.path.dirname(task.annotated_image_path), exist_ok=True)
+            pending = task.annotated_image_path + ".pending.jpg"
+            draw_coco_on_image(task.source_image_path, task.coco_json, task.selected_classes, output_path=pending)
+            os.replace(pending, task.annotated_image_path)
 
     return FileResponse(
         task.annotated_image_path,

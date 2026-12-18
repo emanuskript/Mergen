@@ -126,8 +126,8 @@ ensure_model_weights() {
 
 clean_build_artifacts() {
   log "Removing only this checkout's generated build artifacts..."
-  rm -rf "$REPO_DIR/frontend/.next" "$REPO_DIR/frontend/node_modules" || true
-  rm -rf "$REPO_DIR/backend/.venv" "$REPO_DIR/.deploy-tmp" || true
+  rm -rf "$REPO_DIR/frontend/node_modules" || true
+  rm -rf "$REPO_DIR/.deploy-tmp" || true
 }
 
 require_space() {
@@ -164,6 +164,8 @@ prepare_runtime_config() {
 
   sudo install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$DATA_DIR" "${DATA_DIR}/tasks"
   sudo install -d -m 0750 "$ENV_DIR"
+  sudo touch "$ENV_FILE"
+  sudo chmod 0600 "$ENV_FILE"
   sudo tee "$ENV_FILE" >/dev/null <<EOF
 APP_ENV=production
 MODEL_DIR=${REPO_DIR}/backend/models
@@ -171,6 +173,10 @@ TASK_BASE_DIR=${DATA_DIR}/tasks
 ANALYTICS_DB_PATH=${DATA_DIR}/analytics.db
 CORS_ORIGINS=${PUBLIC_URL}
 MAX_POOL_WORKERS=${BACKEND_MAX_POOL_WORKERS}
+LOW_MEMORY_INFERENCE=${LOW_MEMORY_INFERENCE:-false}
+MALLOC_ARENA_MAX=2
+MALLOC_TRIM_THRESHOLD_=131072
+YOLO_CONFIG_DIR=${DATA_DIR}/.config
 TASK_TTL_MINUTES=${TASK_TTL_MINUTES:-60}
 TASK_CLEANUP_INTERVAL_SECONDS=${TASK_CLEANUP_INTERVAL_SECONDS:-300}
 MAX_UPLOAD_BYTES=${MAX_UPLOAD_BYTES:-209715200}
@@ -188,7 +194,6 @@ PYTHONUNBUFFERED=1
 XDG_CONFIG_HOME=${DATA_DIR}/.config
 MPLCONFIGDIR=${DATA_DIR}/.cache/matplotlib
 EOF
-  sudo chmod 0600 "$ENV_FILE"
   sudo install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
     "${DATA_DIR}/.config" "${DATA_DIR}/.cache/matplotlib"
 }
@@ -259,12 +264,29 @@ EOF
 }
 
 write_nginx_config() {
+  local listeners="listen 80; listen [::]:80;"
+  local redirect=""
+  if [[ "$PUBLIC_URL" == https://* ]]; then
+    listeners="listen 443 ssl; listen [::]:443 ssl;
+    ssl_certificate /etc/letsencrypt/live/$APP_HOST/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$APP_HOST/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security 'max-age=31536000' always;"
+    redirect="server {
+    listen 80; listen [::]:80;
+    server_name $APP_HOST ${LEGACY_IP:-};
+    location ^~ /.well-known/acme-challenge/ { root /var/www/mergen-acme; }
+    location / { return 308 https://$APP_HOST\$request_uri; }
+}"
+  fi
   sudo tee "$NGINX_CONF" >/dev/null <<EOF
+$redirect
 server {
-    listen 80;
-    listen [::]:80;
+    $listeners
     server_name ${APP_HOST};
 
+    server_tokens off;
+    proxy_hide_header X-Powered-By;
     client_max_body_size 200M;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
@@ -322,20 +344,49 @@ server {
 EOF
 }
 
+provision_tls() {
+  [[ "$PUBLIC_URL" == https://* ]] || return 0
+  [[ "$PUBLIC_URL" == "https://$APP_HOST" ]] || fail "HTTPS requires a matching APP_HOST"
+  [[ "${LEGACY_IP:-}" =~ ^[0-9.]*$ ]] || fail "Invalid legacy IP"
+  sudo install -d -m 755 /var/www/mergen-acme /etc/letsencrypt/renewal-hooks/deploy
+  local challenge=/etc/nginx/conf.d/mergen-challenge.conf
+  if ! sudo test -s "/etc/letsencrypt/live/$APP_HOST/fullchain.pem"; then
+    sudo tee "$challenge" >/dev/null <<EOF
+server {
+    listen 80; listen [::]:80;
+    server_name $APP_HOST;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/mergen-acme; }
+    location / { return 503; }
+}
+EOF
+    sudo nginx -t
+    sudo systemctl restart nginx
+  fi
+  sudo certbot certonly --webroot -w /var/www/mergen-acme -d "$APP_HOST" --cert-name "$APP_HOST" \
+    --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring
+  sudo rm -f "$challenge"
+  sudo tee /etc/letsencrypt/renewal-hooks/deploy/mergen-nginx >/dev/null <<'HOOK'
+#!/bin/sh
+nginx -t && systemctl reload nginx
+HOOK
+  sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/mergen-nginx
+  sudo systemctl enable --now certbot.timer
+}
+
 verify_local_frontend() {
-  curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" | grep -q "${APP_TITLE}" \
+  curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" | grep "${APP_TITLE}" >/dev/null \
     || fail "Local frontend on port ${FRONTEND_PORT} is not serving the expected app."
 }
 
 verify_local_nginx() {
-  curl -fsS -H "Host: ${APP_HOST}" "http://127.0.0.1" | grep -q "${APP_TITLE}" \
+  curl -fsS "${EDGE_ARGS[@]}" "${PUBLIC_URL}" | grep "${APP_TITLE}" >/dev/null \
     || fail "Local nginx is not serving the expected frontend."
 }
 
 verify_api() {
-  curl -fsS -H "Host: ${APP_HOST}" "http://127.0.0.1/api/health" >/dev/null \
+  curl -fsS "${EDGE_ARGS[@]}" "${PUBLIC_URL}/api/health" >/dev/null \
     || fail "nginx -> backend health route is broken."
-  curl -fsS -H "Host: ${APP_HOST}" "http://127.0.0.1/api/classes" >/dev/null \
+  curl -fsS "${EDGE_ARGS[@]}" "${PUBLIC_URL}/api/classes" >/dev/null \
     || fail "nginx -> backend classes route is broken."
 }
 
@@ -343,7 +394,7 @@ run_prediction_request() {
   local url="$1"
   local response_file="$2"
 
-  curl -sS -o "${response_file}" -w "%{http_code}" -X POST \
+  curl -sS "${EDGE_ARGS[@]}" -o "${response_file}" -w "%{http_code}" -X POST \
     -H "Host: ${APP_HOST}" \
     -F "image=@${smoke_image}" \
     -F "confidence=0.25" \
@@ -364,7 +415,7 @@ import sys
 Image.new("RGB", (512, 512), "white").save(sys.argv[1])
 PY
 
-  http_code="$(run_prediction_request "http://127.0.0.1/api/predict/single" "${response_file}")" || {
+  http_code="$(run_prediction_request "${PUBLIC_URL}/api/predict/single" "${response_file}")" || {
     dump_backend_logs
     fail "nginx -> backend single prediction route is broken."
   }
@@ -400,12 +451,12 @@ PY
   [ -n "$task_id" ] || fail "Prediction response did not include a task_id."
   [ -n "$annotated_path" ] || fail "Prediction response did not include annotated_image_url."
 
-  curl -fsS -H "Host: ${APP_HOST}" "http://127.0.0.1${annotated_path}" -o /dev/null -D - | grep -qi '^content-type: image/jpeg' \
+  curl -fsS "${EDGE_ARGS[@]}" "${PUBLIC_URL}${annotated_path}" -o /dev/null -D - | grep -qi '^content-type: image/jpeg' \
     || fail "Predicted annotated image is not reachable through nginx."
 }
 
 verify_public_route() {
-  if curl -fsS "${PUBLIC_URL}" | grep -q "${APP_TITLE}"; then
+  if curl -fsS "${PUBLIC_URL}" | grep "${APP_TITLE}" >/dev/null; then
     log "Public URL is serving the expected frontend."
   else
     echo
@@ -416,7 +467,7 @@ verify_public_route() {
 log "Installing base packages..."
 sudo apt-get update -y
 sudo apt-get install -y --no-install-recommends \
-  ca-certificates curl git nginx openssl python3 python3-pip python3-venv \
+  ca-certificates certbot curl git nginx openssl python3 python3-pip python3-venv \
   build-essential libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
   libspatialindex-dev
 
@@ -448,9 +499,11 @@ PUBLIC_URL="${PUBLIC_URL:-http://${APP_HOST}}"
 [[ "${PUBLIC_URL}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] \
   || fail "PUBLIC_URL must be one http(s) origin without a path."
 
-clean_build_artifacts
 require_space
 check_conflicting_services
+EDGE_ARGS=(--noproxy '*' --resolve "$APP_HOST:443:127.0.0.1" --resolve "$APP_HOST:80:127.0.0.1")
+provision_tls
+clean_build_artifacts
 prepare_runtime_config
 
 TMP_ROOT="${REPO_DIR}/.deploy-tmp"
@@ -460,7 +513,9 @@ export TEMP="$TMP_ROOT"
 export TMP="$TMP_ROOT"
 
 log "Preparing backend venv..."
-python3 -m venv "$REPO_DIR/backend/.venv"
+if [ ! -x "$REPO_DIR/backend/.venv/bin/python" ]; then
+  python3 -m venv "$REPO_DIR/backend/.venv"
+fi
 "$REPO_DIR/backend/.venv/bin/pip" install --upgrade pip setuptools wheel
 
 log "Installing backend dependencies..."
@@ -477,7 +532,10 @@ MODEL_DIR="${REPO_DIR}/backend/models" \
   }
 
 log "Building frontend..."
-cd "$REPO_DIR/frontend"
+# Stage the build away from the live standalone server.
+mkdir -p "$TMP_ROOT/frontend"
+git archive HEAD:frontend | tar -x -C "$TMP_ROOT/frontend"
+cd "$TMP_ROOT/frontend"
 rm -rf .next node_modules
 if [ -f package-lock.json ]; then
   TMPDIR="$TMP_ROOT" npm ci --cache "$TMP_ROOT/.npm-cache"
@@ -492,7 +550,10 @@ cp -R .next/static .next/standalone/.next/static
 cp -R public .next/standalone/public
 mkdir -p .next/standalone/.next/cache
 sudo chown -R "$SERVICE_USER:$SERVICE_GROUP" .next/standalone/.next/cache
-rm -rf "$REPO_DIR/frontend/node_modules"
+if [ -d "$REPO_DIR/frontend/.next" ]; then
+  mv "$REPO_DIR/frontend/.next" "$TMP_ROOT/previous-next"
+fi
+mv .next "$REPO_DIR/frontend/.next"
 cd "$REPO_DIR"
 
 log "Writing services and nginx config..."
@@ -533,7 +594,8 @@ sudo systemctl restart "$BACKEND_SERVICE"
 sudo systemctl start "$FRONTEND_SERVICE"
 sudo systemctl restart nginx
 
-sleep 3
+curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "http://127.0.0.1:$BACKEND_PORT/api/health" >/dev/null
+curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "http://127.0.0.1:$FRONTEND_PORT/" >/dev/null
 
 sudo systemctl is-active --quiet "$BACKEND_SERVICE" || fail "Backend service not active."
 sudo systemctl is-active --quiet "$FRONTEND_SERVICE" || fail "Frontend service not active."
@@ -551,4 +613,3 @@ echo "Frontend URL: ${PUBLIC_URL}"
 echo "Backend local: http://127.0.0.1:${BACKEND_PORT}"
 echo "Services: ${BACKEND_SERVICE}, ${FRONTEND_SERVICE}, nginx"
 echo "Secrets file: ${ENV_FILE} (root-readable only)"
-echo "For public production, terminate TLS at nginx or an upstream proxy and set PUBLIC_URL=https://your-domain before rerunning."

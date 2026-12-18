@@ -26,6 +26,8 @@ class TaskState:
     coco_json: dict | None = None
     stats: dict | None = None
     annotated_image_path: str | None = None
+    source_image_path: str | None = None
+    selected_classes: list[str] = field(default_factory=list)
     # Batch-specific
     batch_coco_list: list = field(default_factory=list)
     gallery: list = field(default_factory=list)  # list of {filename, annotated_path}
@@ -45,7 +47,7 @@ def _ensure_task_base_dir() -> str:
 
 def create_task() -> TaskState:
     """Create a new task with a unique ID and working directory."""
-    task_id = uuid.uuid4().hex[:12]
+    task_id = uuid.uuid4().hex
     task_dir = os.path.join(_ensure_task_base_dir(), task_id)
     os.makedirs(task_dir, exist_ok=True)
 

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import tempfile
+from threading import RLock
 
 import matplotlib
 import matplotlib.colors as mcolors
@@ -49,7 +50,17 @@ def _find_label_position(x, y, w, h, existing_positions, img_width, img_height):
     return x, y
 
 
-def draw_coco_on_image(
+# Matplotlib shares process-global state between batch and download threads.
+_render_lock = RLock()
+
+
+def draw_coco_on_image(image_path, coco_json, allowed_classes, output_path=None):
+    with _render_lock:
+        return _draw_coco_on_image(image_path, coco_json, allowed_classes, output_path)
+
+
+
+def _draw_coco_on_image(
     image_path: str,
     coco_json: dict,
     allowed_classes: list[str],

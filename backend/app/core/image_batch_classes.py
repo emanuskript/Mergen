@@ -329,7 +329,11 @@ class ImageBatch:
             "annotations": [
                 annotation.to_coco_format(annotation_id)
                 for image in self.images
-                for annotation_id, annotation in enumerate(image.filter_annotations(), start=1)
+                # Zone checkpoints can also predict non-exportable regions
+                # such as DigitizationArtefactZone. Keep all mapped detections.
+                for annotation_id, annotation in enumerate(
+                    (a for a in image.filter_annotations() if a.name in coco_class_mapping), start=1
+                )
             ],
             "images": [image.to_coco_image_dict() for image in self.images],
         }

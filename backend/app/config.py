@@ -48,6 +48,7 @@ class Settings(BaseSettings):
 
     # Processing
     max_pool_workers: int = 3
+    low_memory_inference: bool = False
     task_ttl_minutes: int = 60
     task_cleanup_interval_seconds: int = 300
     max_upload_bytes: int = 200 * 1024 * 1024

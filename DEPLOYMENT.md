@@ -4,6 +4,22 @@ Mergen is a stateful inference service, not a static site. Production consists
 of a Next.js frontend, one FastAPI/Uvicorn API process, three PyTorch/YOLO model
 checkpoints, persistent task/analytics storage, and a TLS reverse proxy.
 
+## GWDG production VM
+
+From the checkout as the unprivileged operator, run `git pull --ff-only` and
+`bash production.sh`. The wrapper sets the DNS name, redirects the legacy IP
+and enables low-memory inference. Keep TCP 80 reachable for certificate
+renewal. The public analysis URL is https://mergen.134-76-19-184.sslip.io/analyze.
+The name depends on the public IP. Update the wrapper if that address changes.
+
+With `LOW_MEMORY_INFERENCE=true` a single worker releases the previous
+checkpoint before loading the next. All three models still run with the
+same prediction settings. This trades more checkpoint reads for less swapping.
+For up to ten minutes, the worker can reuse up to 18 small model outputs keyed by the exact page digest, weights metadata and prediction settings. No source pixels are cached by that worker. Restart the backend when replacing weights.
+Use the normal resident pool on larger machines. Single-image JPEG exports
+render on first download. The COCO response remains available immediately
+after inference and merging.
+
 ## Supported target and capacity
 
 - Ubuntu 22.04 or 24.04, x86-64.

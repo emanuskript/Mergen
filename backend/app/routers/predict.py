@@ -27,6 +27,7 @@ from app.services.visualization import draw_coco_on_image
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["predict"])
+_single_slots = asyncio.Semaphore(1 if settings.low_memory_inference else settings.max_pool_workers)
 
 # Valid image extensions for batch processing
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
@@ -193,10 +194,17 @@ async def predict_single(
     safe_name = os.path.basename(image.filename or "upload.jpg")
     if safe_name in {"", ".", ".."}:
         safe_name = "upload.jpg"
-    img_path = os.path.join(task_dir, safe_name)
+    source_dir = os.path.join(task_dir, "source")
+    os.mkdir(source_dir)
+    img_path = os.path.join(source_dir, safe_name)
 
     await _save_upload_with_limit(image, img_path)
 
+    async with _single_slots:
+        return await asyncio.to_thread(_predict_saved, task, img_path, confidence, iou, selected_classes)
+
+
+def _predict_saved(task, img_path, confidence, iou, selected_classes):
     _validate_image_file(img_path)
 
     try:
@@ -210,15 +218,16 @@ async def predict_single(
             coco_json = combine_and_filter_predictions(img_path, labels_folders)
 
         filtered_coco = filter_coco_by_classes(coco_json, selected_classes)
-        annotated_path = os.path.join(task_dir, "annotated.jpg")
-        draw_coco_on_image(img_path, filtered_coco, selected_classes, output_path=annotated_path)
+        # The interactive viewer uses COCO directly. Render only on export.
+        task.source_image_path = img_path
+        task.selected_classes = selected_classes
 
         stats = stats_from_coco(filtered_coco)
 
         task.status = "completed"
         task.coco_json = filtered_coco
         task.stats = stats
-        task.annotated_image_path = annotated_path
+        task.annotated_image_path = os.path.join(get_task_dir(task.task_id), "annotated.jpg")
 
         return {
             "task_id": task.task_id,
@@ -232,7 +241,7 @@ async def predict_single(
         logger.exception("Single prediction failed due to missing file: task_id=%s", task.task_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Prediction backend is not ready: {exc}",
+            detail="Prediction backend is not ready.",
         ) from exc
     except ValueError as exc:
         logger.exception("Single prediction validation error: task_id=%s", task.task_id)
@@ -241,7 +250,7 @@ async def predict_single(
         logger.exception("Unhandled single prediction error: task_id=%s", task.task_id)
         raise HTTPException(
             status_code=500,
-            detail=f"Single prediction failed: {exc}",
+            detail="Single prediction failed.",
         ) from exc
 
 
